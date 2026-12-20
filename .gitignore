@@ -1,0 +1,5 @@
+downloads/
+__pycache__/
+*.log
+*.mp3
+*.mp4

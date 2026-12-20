@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>yt-dlp 下載器</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", sans-serif;
+            background: #f5f5f5; min-height: 100vh; padding: 20px;
+        }
+        .container { max-width: 640px; margin: 0 auto; }
+        .card {
+            background: white; border-radius: 12px; padding: 24px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+        }
+        h1 { font-size: 1.5rem; font-weight: 600; color: #1a1a1a; margin-bottom: 20px; }
+        .input-group { display: flex; gap: 8px; margin-bottom: 16px; }
+        input[type="url"] {
+            flex: 1; padding: 12px 16px; border: 1px solid #ddd; border-radius: 8px;
+            font-size: 1rem; outline: none; transition: border-color 0.2s;
+        }
+        input[type="url"]:focus { border-color: #0066cc; }
+        button {
+            padding: 12px 24px; border: none; border-radius: 8px;
+            font-size: 1rem; font-weight: 500; cursor: pointer; transition: background 0.2s;
+        }
+        .btn-primary { background: #0066cc; color: white; width: 100%; }
+        .btn-primary:hover:not(:disabled) { background: #0052a3; }
+        .btn-primary:disabled { background: #ccc; cursor: not-allowed; }
+        .btn-secondary { background: #e8e8e8; color: #333; }
+        .btn-secondary:hover:not(:disabled) { background: #ddd; }
+        .section { margin-top: 24px; padding-top: 24px; border-top: 1px solid #eee; }
+        .section-title { font-size: 1rem; font-weight: 600; color: #333; margin-bottom: 12px; }
+        .info-box {
+            display: none; background: #f8f9fa; border-radius: 8px; padding: 16px;
+            margin-bottom: 16px;
+        }
+        .info-box.visible { display: block; }
+        .info-row { display: flex; gap: 12px; align-items: flex-start; }
+        .thumb { width: 120px; height: 68px; object-fit: cover; border-radius: 6px; flex-shrink: 0; }
+        .info-text { flex: 1; min-width: 0; }
+        .info-title { font-weight: 600; color: #1a1a1a; margin-bottom: 4px; word-break: break-word; }
+        .info-meta { font-size: 0.875rem; color: #666; }
+        .format-options { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+        .format-btn {
+            flex: 1; min-width: 120px; padding: 12px; border: 2px solid #ddd;
+            background: white; border-radius: 8px; text-align: center;
+            transition: all 0.2s;
+        }
+        .format-btn.active { border-color: #0066cc; background: #eef5ff; color: #0066cc; }
+        .format-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+        .quality-select {
+            width: 100%; padding: 12px; border: 1px solid #ddd; border-radius: 8px;
+            font-size: 1rem; background: white; display: none;
+        }
+        .quality-select.visible { display: block; }
+        .status-box {
+            display: none; background: #f8f9fa; border-radius: 8px; padding: 16px;
+            margin-top: 16px;
+        }
+        .status-box.visible { display: block; }
+        .status-row { display: flex; justify-content: space-between; align-items: center; }
+        .status-label { font-weight: 500; color: #333; }
+        .status-value { font-family: monospace; font-size: 0.875rem; color: #666; }
+        .progress-bar {
+            height: 6px; background: #eee; border-radius: 3px; margin-top: 12px; overflow: hidden;
+        }
+        .progress-fill { height: 100%; background: #0066cc; width: 0%; transition: width 0.3s; }
+        .download-link {
+            display: none; margin-top: 16px; padding: 12px; text-align: center;
+            background: #eef5ff; border-radius: 8px; color: #0066cc;
+            text-decoration: none; font-weight: 500;
+        }
+        .download-link.visible { display: block; }
+        .error-box {
+            display: none; background: #fff0f0; border: 1px solid #ffcccc;
+            color: #cc0000; border-radius: 8px; padding: 12px; margin-top: 16px;
+        }
+        .error-box.visible { display: block; }
+        .spinner {
+            display: inline-block; width: 16px; height: 16px; border: 2px solid #ccc;
+            border-top-color: #0066cc; border-radius: 50%; animation: spin 1s linear infinite;
+            margin-right: 8px; vertical-align: middle;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        .hidden { display: none !important; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="card">
+            <h1>yt-dlp 下載器</h1>
+
+            <!-- 輸入區 -->
+            <div class="input-group">
+                <input type="url" id="urlInput" placeholder="貼上 YouTube / 支援網站的連結" required>
+                <button type="button" class="btn-primary" id="btnInfo">取得資訊</button>
+            </div>
+
+            <!-- 影片資訊顯示 -->
+            <div class="info-box" id="infoBox">
+                <div class="info-row">
+                    <img class="thumb" id="thumbImg" src="" alt="縮圖">
+                    <div class="info-text">
+                        <div class="info-title" id="videoTitle">-</div>
+                        <div class="info-meta" id="videoDuration">-</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 格式選擇 -->
+            <div class="section">
+                <div class="section-title">選擇格式</div>
+                <div class="format-options">
+                    <button type="button" class="format-btn active" data-format="video" id="btnVideo">影片 (MP4)</button>
+                    <button type="button" class="format-btn" data-format="audio" id="btnAudio">MP3 音訊</button>
+                </div>
+                <select class="quality-select" id="qualitySelect">
+                    <option value="best">最佳畫質</option>
+                    <option value="1080">1080p</option>
+                    <option value="720">720p</option>
+                    <option value="480">480p</option>
+                    <option value="360">360p</option>
+                </select>
+            </div>
+
+            <!-- 下載按鈕 -->
+            <button type="button" class="btn-primary" id="btnDownload" disabled>
+                <span class="spinner hidden" id="dlSpinner"></span>
+                <span id="dlText">開始下載</span>
+            </button>
+
+            <!-- 狀態顯示 -->
+            <div class="status-box" id="statusBox">
+                <div class="status-row">
+                    <span class="status-label">狀態</span>
+                    <span class="status-value" id="statusText">-</span>
+                </div>
+                <div class="status-row">
+                    <span class="status-label">訊息</span>
+                    <span class="status-value" id="statusMsg">-</span>
+                </div>
+                <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+            </div>
+
+            <!-- 存檔：手機優先跳分享/存檔選單，備用直接下載連結 -->
+            <button type="button" class="btn-primary hidden" id="btnSave" style="margin-top:16px;">儲存檔案</button>
+            <a class="download-link" id="downloadLink" href="#" download>直接下載（備用）</a>
+
+            <!-- 錯誤顯示 -->
+            <div class="error-box" id="errorBox"></div>
+        </div>
+    </div>
+
+    <script>
+        // 狀態
+        let currentJobId = null;
+        let currentFormat = 'video';
+        let pollTimer = null;
+        let currentTitle = '';
+        let preparedFile = null;  // 完成時先備好的 File，點存檔直接跳分享選單
+
+        // DOM 元素
+        const urlInput = document.getElementById('urlInput');
+        const btnInfo = document.getElementById('btnInfo');
+        const infoBox = document.getElementById('infoBox');
+        const thumbImg = document.getElementById('thumbImg');
+        const videoTitle = document.getElementById('videoTitle');
+        const videoDuration = document.getElementById('videoDuration');
+        const btnVideo = document.getElementById('btnVideo');
+        const btnAudio = document.getElementById('btnAudio');
+        const qualitySelect = document.getElementById('qualitySelect');
+        const btnDownload = document.getElementById('btnDownload');
+        const dlSpinner = document.getElementById('dlSpinner');
+        const dlText = document.getElementById('dlText');
+        const statusBox = document.getElementById('statusBox');
+        const statusText = document.getElementById('statusText');
+        const statusMsg = document.getElementById('statusMsg');
+        const progressFill = document.getElementById('progressFill');
+        const downloadLink = document.getElementById('downloadLink');
+        const btnSave = document.getElementById('btnSave');
+        const errorBox = document.getElementById('errorBox');
+
+        // 格式切換
+        btnVideo.addEventListener('click', () => setFormat('video'));
+        btnAudio.addEventListener('click', () => setFormat('audio'));
+
+        function setFormat(fmt) {
+            currentFormat = fmt;
+            btnVideo.classList.toggle('active', fmt === 'video');
+            btnAudio.classList.toggle('active', fmt === 'audio');
+            qualitySelect.classList.toggle('visible', fmt === 'video');
+            btnDownload.disabled = false;
+            dlText.textContent = '開始下載';
+            dlSpinner.classList.add('hidden');
+            resetStatus();
+        }
+
+        // 取得資訊
+        btnInfo.addEventListener('click', async () => {
+            const url = urlInput.value.trim();
+            if (!url) { showError('請輸入網址'); return; }
+
+            btnInfo.disabled = true; btnInfo.textContent = '載入中...';
+            errorBox.classList.remove('visible');
+
+            try {
+                const res = await fetch('/api/info', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ url })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || '請求失敗');
+
+                // 顯示資訊
+                thumbImg.src = data.thumbnail || '';
+                currentTitle = data.title || '';
+                videoTitle.textContent = data.title || '未知標題';
+                const dur = data.duration;
+                videoDuration.textContent = dur ? formatDuration(dur) : '未知長度';
+                infoBox.classList.add('visible');
+                btnDownload.disabled = false;
+            } catch (e) {
+                showError(e.message);
+            } finally {
+                btnInfo.disabled = false; btnInfo.textContent = '取得資訊';
+            }
+        });
+
+        // 開始下載
+        btnDownload.addEventListener('click', async () => {
+            const url = urlInput.value.trim();
+            if (!url) { showError('請輸入網址'); return; }
+
+            const quality = qualitySelect.value;
+            btnDownload.disabled = true;
+            dlText.textContent = '建立任務...';
+            dlSpinner.classList.remove('hidden');
+            resetStatus();
+            errorBox.classList.remove('visible');
+
+            try {
+                const res = await fetch('/api/download', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ url, format: currentFormat, quality, title: currentTitle })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || '建立下載任務失敗');
+
+                currentJobId = data.job_id;
+                statusBox.classList.add('visible');
+                dlText.textContent = '下載中...';
+                startPolling();
+            } catch (e) {
+                showError(e.message);
+                btnDownload.disabled = false;
+                dlText.textContent = '開始下載';
+                dlSpinner.classList.add('hidden');
+            }
+        });
+
+        // 輪詢狀態
+        function startPolling() {
+            if (pollTimer) clearInterval(pollTimer);
+            pollTimer = setInterval(async () => {
+                if (!currentJobId) return;
+                try {
+                    const res = await fetch(`/api/job/${currentJobId}`);
+                    const job = await res.json();
+                    updateStatus(job);
+                    if (job.status === 'completed') {
+                        clearInterval(pollTimer);
+                        pollTimer = null;
+                        downloadLink.href = `/api/file/${currentJobId}`;
+                        downloadLink.download = job.filename || '';
+                        downloadLink.classList.add('visible');
+                        prepareFile(job.filename);
+                        dlText.textContent = '下載完成';
+                        dlSpinner.classList.add('hidden');
+                        btnDownload.disabled = false;
+                    } else if (job.status === 'failed') {
+                        clearInterval(pollTimer);
+                        pollTimer = null;
+                        showError(job.message || '下載失敗');
+                        btnDownload.disabled = false;
+                        dlText.textContent = '開始下載';
+                        dlSpinner.classList.add('hidden');
+                    }
+                } catch (e) {
+                    console.error('Poll error:', e);
+                }
+            }, 2000);
+        }
+
+        function updateStatus(job) {
+            statusText.textContent = job.status;
+            statusMsg.textContent = job.message || '';
+            progressFill.style.width = `${job.progress || 0}%`;
+        }
+
+        // 下載完成就先把檔案備好，點「儲存檔案」直接跳手機分享/存檔選單
+        async function prepareFile(filename) {
+            preparedFile = null;
+            btnSave.classList.remove('hidden');
+            btnSave.disabled = true;
+            btnSave.textContent = '準備檔案中...';
+            try {
+                const res = await fetch(`/api/file/${currentJobId}`);
+                const blob = await res.blob();
+                preparedFile = new File([blob], filename || 'download', { type: blob.type });
+                btnSave.textContent = '儲存檔案';
+            } catch (e) {
+                btnSave.textContent = '儲存檔案（用下方備用連結）';
+            } finally {
+                btnSave.disabled = false;
+            }
+        }
+
+        btnSave.addEventListener('click', async () => {
+            if (preparedFile && navigator.canShare && navigator.canShare({ files: [preparedFile] })) {
+                try {
+                    await navigator.share({ files: [preparedFile] });
+                    return;
+                } catch (e) {
+                    if (e.name === 'AbortError') return;
+                }
+            }
+            downloadLink.click();
+        });
+
+        function resetStatus() {
+            statusBox.classList.remove('visible');
+            downloadLink.classList.remove('visible');
+            btnSave.classList.add('hidden');
+            preparedFile = null;
+            statusText.textContent = '-';
+            statusMsg.textContent = '-';
+            progressFill.style.width = '0%';
+            currentJobId = null;
+        }
+
+        function showError(msg) {
+            errorBox.textContent = msg;
+            errorBox.classList.add('visible');
+        }
+
+        function formatDuration(seconds) {
+            const h = Math.floor(seconds / 3600);
+            const m = Math.floor((seconds % 3600) / 60);
+            const s = seconds % 60;
+            return (h > 0 ? `${h}:` : '') + `${m}:${s.toString().padStart(2, '0')}`;
+        }
+    </script>
+</body>
+</html>
