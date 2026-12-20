@@ -43,4 +43,4 @@ python3 server.py
 
 ## 授權
 
-MIT，見 [LICENSE](LICENSE)。
+MITNC-1.0 (MIT + NO CLAUDE)，見 [LICENSE](LICENSE)。
