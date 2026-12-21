@@ -76,6 +76,25 @@ DOWNLOADS_DIR = os.path.join(os.path.dirname(__file__), 'downloads')
 # 確保下載目錄存在
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
 
+# 隱私清理：上傳/產出檔案超過 15 分鐘自動刪除
+def _cleanup_old_files(dirs, max_age=900):
+    while True:
+        time.sleep(60)
+        now = time.time()
+        for d in dirs:
+            try:
+                for name in os.listdir(d):
+                    p = os.path.join(d, name)
+                    try:
+                        if os.path.isfile(p) and now - os.path.getmtime(p) > max_age:
+                            os.remove(p)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+
+threading.Thread(target=_cleanup_old_files, args=([DOWNLOADS_DIR],), daemon=True).start()
+
 # 作業狀態儲存（ thread-safe )
 jobs = {}
 jobs_lock = threading.Lock()
