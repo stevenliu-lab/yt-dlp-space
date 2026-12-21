@@ -40,7 +40,22 @@ def _find_ffmpeg():
 
 YT_DLP_CMD = _find_yt_dlp()
 FFMPEG = _find_ffmpeg()
-NODE = os.environ.get('NODE_PATH') or shutil.which('node')
+def _find_node():
+    p = os.environ.get('NODE_PATH') or shutil.which('node') or shutil.which('nodejs')
+    if p:
+        return p
+    try:
+        from nodejs import node as _node_pkg
+        return str(_node_pkg.path)
+    except Exception:
+        try:
+            _pip_install('nodejs-bin')
+            from nodejs import node as _node_pkg
+            return str(_node_pkg.path)
+        except Exception:
+            return None  # 沒 node 只是 YouTube 挑戰可能 403，不擋啟動
+
+NODE = _find_node()
 
 
 def common_args():
