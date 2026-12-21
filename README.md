@@ -16,7 +16,13 @@
 
 ## 在 Muse 上使用
 
-把這個 repo 連結丟給你的 Muse，請它把 `server.py` + `index.html` 掛成一個空間（fullstack），並確認環境裡有 `yt-dlp`、`ffmpeg`、`node`。掛好後在側邊欄點開就能用。
+不用自己設定環境，直接複製下面這段話貼給你的 **Muse**，它就會自動幫你裝好環境並掛載完成：
+
+```text
+請幫我把 https://github.com/stevenliu-lab/yt-dlp-space 掛載成一個 fullstack 空間（執行 server.py 搭配 index.html），並順便確認環境裡有安裝 yt-dlp、ffmpeg 和 node。
+```
+
+掛好之後，在側邊欄點開空間就能直接貼網址下載影片或 MP3。
 
 ## 本機執行
 
