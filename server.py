@@ -8,13 +8,38 @@ import re
 import shutil
 import subprocess
 import threading
+import sys
 import time
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, quote, urlparse
 
-# 工具路徑：可用環境變數覆寫，否則從 PATH 尋找
-YT_DLP = os.environ.get('YT_DLP_PATH') or shutil.which('yt-dlp') or 'yt-dlp'
-FFMPEG = os.environ.get('FFMPEG_PATH') or shutil.which('ffmpeg')
+# 工具路徑：可用環境變數覆寫，否則從 PATH 尋找；缺了就自動 pip 安裝備援
+def _pip_install(pkg):
+    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--quiet', '--break-system-packages', pkg])
+
+def _find_yt_dlp():
+    p = os.environ.get('YT_DLP_PATH') or shutil.which('yt-dlp')
+    if p:
+        return [p]
+    try:
+        import yt_dlp  # noqa
+    except ImportError:
+        _pip_install('yt-dlp')
+    return [sys.executable, '-m', 'yt_dlp']
+
+def _find_ffmpeg():
+    p = os.environ.get('FFMPEG_PATH') or shutil.which('ffmpeg')
+    if p:
+        return p
+    try:
+        import imageio_ffmpeg
+    except ImportError:
+        _pip_install('imageio-ffmpeg')
+        import imageio_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+YT_DLP_CMD = _find_yt_dlp()
+FFMPEG = _find_ffmpeg()
 NODE = os.environ.get('NODE_PATH') or shutil.which('node')
 
 
@@ -154,7 +179,7 @@ class YTDLPHandler(BaseHTTPRequestHandler):
 
         # 使用 yt-dlp --simulate取得資訊
         cmd = [
-            YT_DLP, *common_args(), '--print', 'title',
+            *YT_DLP_CMD, *common_args(), '--print', 'title',
             '--print', 'duration',
             '--print', 'thumbnail',
             '--simulate', '--no-warnings', url
@@ -305,7 +330,7 @@ class YTDLPHandler(BaseHTTPRequestHandler):
 
     def build_download_command(self, url, output_format, quality, filepath, fallback=False):
         """建構 yt-dlp 下載指令"""
-        cmd = [YT_DLP, *common_args(), '--newline']
+        cmd = [ *YT_DLP_CMD, *common_args(), '--newline']
 
         # 設定輸出檔案
         cmd.extend(['-o', filepath])
