@@ -139,14 +139,14 @@ async function startAgentDownload(
     ...(filename
       ? []
       : [
-          `2. Get the title for the saved filename: ~/workspace/tools/ytvenv/bin/yt-dlp --js-runtimes node:/usr/bin/node --print title --simulate --no-warnings --no-playlist ${quotedUrl} — sanitize it by replacing <>:"/\\|?* and control characters with _ and trimming to 120 chars, then use "<title>.${ext}" as the filename in step 7; if that lookup fails, use "${jobId}.${ext}".`,
+          `2. Get the title for the saved filename: yt-dlp (resolve it first: command -v yt-dlp, else ~/workspace/tools/ytvenv/bin/yt-dlp, else pip install yt-dlp; add --js-runtimes node:$(command -v node) if node exists) --print title --simulate --no-warnings --no-playlist ${quotedUrl} — sanitize it by replacing <>:"/\\|?* and control characters with _ and trimming to 120 chars, then use "<title>.${ext}" as the filename in step 7; if that lookup fails, use "${jobId}.${ext}".`,
         ]),
-    `${filename ? 2 : 3}. Run exactly: mkdir -p ~/workspace/yt-dlp-space/downloads && ~/workspace/tools/ytvenv/bin/yt-dlp --js-runtimes node:/usr/bin/node --ffmpeg-location /usr/bin/ffmpeg ${formatArgs} --no-warnings --no-playlist --newline -o ~/workspace/yt-dlp-space/downloads/${jobId}.${ext} ${quotedUrl}`,
+    `${filename ? 2 : 3}. Run exactly: mkdir -p ~/workspace/yt-dlp-space/downloads && yt-dlp (same resolved binary as above; add --js-runtimes node:$(command -v node) and --ffmpeg-location $(command -v ffmpeg) when available) ${formatArgs} --no-warnings --no-playlist --newline -o ~/workspace/yt-dlp-space/downloads/${jobId}.${ext} ${quotedUrl}`,
     `   If that fails with HTTP 403, retry once with the alternate format selector ${args.format === "audio" ? "'-f bestaudio[ext=m4a]/bestaudio/best -x --audio-format mp3'" : "'-f best[ext=mp4]/best --merge-output-format mp4'"} before reporting failure.`,
     `   Run it in the background redirecting output to /tmp/${jobId}.log, and while it runs, every ~30 seconds read the last [download] percent from the log and call artifact action updateJobProgress on slug ${ctx.slug} with {"jobId":"${jobId}","progress":<percent>,"message":"下載中 <percent>%"}. Skip progress calls if the download finishes quickly.`,
-    `${filename ? 3 : 4}. If yt-dlp fails, call action failJob with {"jobId":"${jobId}","message":"下載失敗：<last ERROR line>"} and stop.`,
+    `${filename ? 3 : 4}. If anything fails at any step (tool missing, command error, file not found), you MUST call action failJob with {"jobId":"${jobId}","message":"下載失敗：<last ERROR line>"} and stop.`,
     `${filename ? 4 : 5}. On success, split the file into 8MB pieces: cd ~/workspace/yt-dlp-space/downloads && split -b 8M ${jobId}.${ext} ${jobId}.part-  (pieces are named ${jobId}.part-aa, -ab, ... in order).`,
-    `${filename ? 5 : 6}. For each piece in order, call action appendJobChunk with {"jobId":"${jobId}","index":<0-based index>,"totalChunks":<piece count>,"dataBase64":{"$file":"/home/hatch/workspace/yt-dlp-space/downloads/<piece name>"}}.`,
+    `${filename ? 5 : 6}. For each piece in order, call action appendJobChunk with {"jobId":"${jobId}","index":<0-based index>,"totalChunks":<piece count>,"dataBase64":{"$file":"$HOME/workspace/yt-dlp-space/downloads/<piece name>" (expand $HOME to the real home path)}}.`,
     `${filename ? 6 : 7}. Call action completeJob with {"jobId":"${jobId}","totalChunks":<piece count>,"filename":${filename ? JSON.stringify(filename) : `"<filename from step 2>"`},"ext":"${ext}"}.`,
     `${filename ? 7 : 8}. Delete the downloaded file and pieces, then stop. Do not message the user; the space UI shows progress and the finished download.`,
   ].join("\n");
