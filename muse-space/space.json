@@ -1,0 +1,8 @@
+{
+  "description": "A yt-dlp downloader space where the user pastes a link, gets video info, chooses MP4 video or MP3 audio and quality, watches download progress, and downloads the finished file.",
+  "entry": "client/dist/index.html",
+  "name": "yt-dlp 下載器",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "yt-dlp-xia-zai-qi-2"
+}
