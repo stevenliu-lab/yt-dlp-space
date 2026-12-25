@@ -1,7 +1,12 @@
 // yt-dlp 下載器 — faithful port of ~/workspace/yt-dlp-space/index.html:
 // 貼連結 → 取得資訊 → 選格式與畫質 → 下載進度 → 下載檔案。
+//
+// 畫面狀態持久化：網址、格式、畫質、任務編號存在 localStorage，頁面重新
+// 載入、切換 App、離開再回來都會恢復並繼續輪詢 getJob，完成後下載按鈕
+// 還在。localStorage 被清掉時，改向伺服器問最近一個任務（getLatestJob，
+// 只回給空間擁有者）接回來。
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -10,10 +15,68 @@ import { api, type ApiResponse } from "./api";
 
 const FIELDS = actionFields<typeof Actions>();
 
-type Info = ApiResponse<typeof api, "getInfo">;
 type DownloadResult = ApiResponse<typeof api, "startDownload">;
 type Format = "video" | "audio";
 type Quality = "best" | "1080" | "720" | "480" | "360";
+const QUALITIES: Quality[] = ["best", "1080", "720", "480", "360"];
+
+type VideoInfo = {
+  url: string;
+  title: string | null;
+  duration: number | null;
+  thumbnailUrl: string | null;
+};
+
+type PersistedState = {
+  url: string;
+  format: Format;
+  quality: Quality;
+  jobId: string | null;
+  // A job the user cleared (or that expired) must not be resurrected by
+  // the server-side latest-job recovery on the next load.
+  dismissedJobId: string | null;
+  info: { url: string; title: string | null; duration: number | null } | null;
+};
+
+const STORAGE_KEY = "yt-dlp-downloader-state-v1";
+
+function loadPersistedState(): PersistedState {
+  const fallback: PersistedState = {
+    url: "",
+    format: "video",
+    quality: "best",
+    jobId: null,
+    dismissedJobId: null,
+    info: null,
+  };
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<PersistedState>;
+    return {
+      url: typeof parsed.url === "string" ? parsed.url : "",
+      format: parsed.format === "audio" ? "audio" : "video",
+      quality: QUALITIES.includes(parsed.quality as Quality)
+        ? (parsed.quality as Quality)
+        : "best",
+      jobId: typeof parsed.jobId === "string" && parsed.jobId ? parsed.jobId : null,
+      dismissedJobId:
+        typeof parsed.dismissedJobId === "string" && parsed.dismissedJobId
+          ? parsed.dismissedJobId
+          : null,
+      info:
+        parsed.info && typeof parsed.info.url === "string"
+          ? {
+              url: parsed.info.url,
+              title: typeof parsed.info.title === "string" ? parsed.info.title : null,
+              duration: typeof parsed.info.duration === "number" ? parsed.info.duration : null,
+            }
+          : null,
+    };
+  } catch {
+    return fallback;
+  }
+}
 
 function formatDuration(seconds: number): string {
   const total = Math.floor(seconds);
@@ -30,12 +93,18 @@ function formatSize(bytes: number): string {
 }
 
 export function App() {
-  const [url, setUrl] = useState("");
-  const [info, setInfo] = useState<Info | null>(null);
-  const [format, setFormat] = useState<Format>("video");
-  const [quality, setQuality] = useState<Quality>("best");
+  // Read once on mount; every change below is written back by the persist
+  // effect, so a reload / app switch restores exactly where the user left.
+  const [restored] = useState<PersistedState>(loadPersistedState);
+  const [url, setUrl] = useState(restored.url);
+  const [info, setInfo] = useState<VideoInfo | null>(
+    restored.info ? { ...restored.info, thumbnailUrl: null } : null,
+  );
+  const [format, setFormat] = useState<Format>(restored.format);
+  const [quality, setQuality] = useState<Quality>(restored.quality);
   const [result, setResult] = useState<DownloadResult | null>(null);
-  const [pendingJobId, setPendingJobId] = useState<string | null>(null);
+  const [pendingJobId, setPendingJobId] = useState<string | null>(restored.jobId);
+  const [dismissedJobId, setDismissedJobId] = useState<string | null>(restored.dismissedJobId);
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState("");
   // The finished file, fetched as soon as the download completes so the
@@ -45,12 +114,40 @@ export function App() {
   // saving the file.
   const [preparedFile, setPreparedFile] = useState<File | null>(null);
   const [prepareState, setPrepareState] = useState<"idle" | "loading" | "ready" | "failed">("idle");
+  // Once the user touches the form, a late latest-job recovery must not
+  // overwrite what they typed.
+  const interactedRef = useRef(false);
+  const adoptedLatestRef = useRef(false);
+  const syncedJobRef = useRef<string | null>(null);
+
+  // Persist form + job state on every change.
+  useEffect(() => {
+    try {
+      const state: PersistedState = {
+        url,
+        format,
+        quality,
+        jobId: pendingJobId,
+        dismissedJobId,
+        info: info ? { url: info.url, title: info.title, duration: info.duration } : null,
+      };
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Storage unavailable (private mode / cleared): the server-side
+      // latest-job recovery below is the fallback.
+    }
+  }, [url, format, quality, pendingJobId, dismissedJobId, info]);
 
   const getInfo = useMutation({
     mutationFn: (value: string) => api.getInfo({ url: value }),
-    onSuccess: (data) => {
+    onSuccess: (data, value) => {
       if (data.ok) {
-        setInfo(data);
+        setInfo({
+          url: value,
+          title: data.title,
+          duration: data.duration,
+          thumbnailUrl: data.thumbnailUrl,
+        });
         setError("");
       } else {
         setInfo(null);
@@ -62,13 +159,20 @@ export function App() {
 
   const startDownload = useMutation({
     mutationFn: () =>
-      api.startDownload({ url: url.trim(), format, quality, title: info?.title ?? null }),
+      api.startDownload({
+        url: url.trim(),
+        format,
+        quality,
+        title: info && info.url === url.trim() ? info.title : null,
+      }),
     onSuccess: (data) => {
-      if (data.ok && data.pending && data.jobId) {
+      if (data.ok && data.jobId) {
+        // Persist the job id right away (via state) whether it is still
+        // pending or already finished, so a reload keeps polling it and
+        // the finished file's download button survives.
         setPendingJobId(data.jobId);
-        setError("");
-      } else if (data.ok) {
-        setResult(data);
+        setDismissedJobId(null);
+        setResult(data.pending ? null : data);
         setError("");
       } else {
         setResult(null);
@@ -82,26 +186,114 @@ export function App() {
     queryKey: ["job", pendingJobId],
     queryFn: () => api.getJob({ jobId: pendingJobId ?? "" }),
     enabled: pendingJobId !== null,
-    // Poll the background job until it reaches a terminal state.
+    // Poll the background job until it reaches a terminal state. This
+    // resumes automatically after a reload because pendingJobId is
+    // restored from localStorage.
     refetchInterval: (query) =>
       query.state.data?.status === "completed" || query.state.data?.status === "failed" ? false : 3000,
+    refetchOnWindowFocus: true,
   });
   const jobData = pendingJobId !== null ? job.data : undefined;
+  const refetchJob = job.refetch;
+
+  // Returning from another app: timers may have been throttled while
+  // away, so refresh the job state immediately when the page is visible.
+  useEffect(() => {
+    if (pendingJobId === null) return;
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refetchJob();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+    };
+  }, [pendingJobId, refetchJob]);
+
+  // Server-side recovery: no persisted job id (storage cleared, new
+  // device, or the page died before startDownload returned the id) —
+  // adopt the most recent job if it matches the restored form, or if
+  // the form is still blank.
+  const latestJob = useQuery({
+    queryKey: ["latestJob"],
+    queryFn: () => api.getLatestJob({}),
+    enabled: restored.jobId === null,
+    staleTime: Infinity,
+    retry: false,
+  });
+  useEffect(() => {
+    const recovered = latestJob.data?.job;
+    if (!recovered || adoptedLatestRef.current || interactedRef.current) return;
+    if (recovered.jobId === dismissedJobId) return;
+    if (restored.url.trim() && recovered.url !== restored.url.trim()) return;
+    adoptedLatestRef.current = true;
+    setUrl(recovered.url);
+    setFormat(recovered.format);
+    setQuality(QUALITIES.includes(recovered.quality as Quality) ? (recovered.quality as Quality) : "best");
+    if (recovered.title) {
+      setInfo((prev) =>
+        prev && prev.url === recovered.url
+          ? prev
+          : { url: recovered.url, title: recovered.title, duration: null, thumbnailUrl: null },
+      );
+    }
+    setPendingJobId(recovered.jobId);
+  }, [latestJob.data, dismissedJobId, restored.url]);
+
+  // A restored job id alone is enough to rebuild the form from the
+  // server's copy of the job (once per job, never overwriting typing).
+  useEffect(() => {
+    if (!jobData || pendingJobId === null || syncedJobRef.current === pendingJobId) return;
+    syncedJobRef.current = pendingJobId;
+    if (!url.trim() && jobData.url) {
+      setUrl(jobData.url);
+      if (jobData.format) setFormat(jobData.format);
+      if (jobData.quality && QUALITIES.includes(jobData.quality as Quality)) {
+        setQuality(jobData.quality as Quality);
+      }
+    }
+    if (jobData.title && jobData.url) {
+      setInfo((prev) =>
+        prev && prev.url === jobData.url
+          ? prev
+          : { url: jobData.url ?? "", title: jobData.title, duration: null, thumbnailUrl: null },
+      );
+    }
+  }, [jobData, pendingJobId, url]);
+
+  // The finished file is deleted 15 minutes after completion. If the
+  // restored job is gone or expired, drop it (and remember it as
+  // dismissed) instead of resurrecting the same error on every load.
+  useEffect(() => {
+    if (jobData?.status !== "failed" || pendingJobId === null) return;
+    const gone =
+      jobData.message === "找不到此作業" || jobData.message.includes("已超過 15 分鐘");
+    if (!gone) return;
+    setDismissedJobId(pendingJobId);
+    setPendingJobId(null);
+    setResult(null);
+    setError(jobData.message);
+  }, [jobData, pendingJobId]);
+
   const downloading =
     startDownload.isPending || (pendingJobId !== null && jobData?.status !== "completed" && jobData?.status !== "failed");
   const completed = result?.ok === true || jobData?.status === "completed";
   const downloadUrl = result?.downloadUrl ?? jobData?.downloadUrl ?? null;
   const downloadFilename = result?.filename ?? jobData?.filename ?? null;
   const downloadSize = result?.fileSize ?? jobData?.fileSize ?? null;
+  const startedAtMs = jobData?.startedAtMs ?? null;
   useEffect(() => {
     if (!downloading) return;
-    setElapsed(0);
-    const started = Date.now();
-    const timer = setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 1000);
+    const started = startedAtMs ?? Date.now();
+    const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - started) / 1000)));
+    tick();
+    const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
-  }, [downloading]);
+  }, [downloading, startedAtMs]);
 
   function handleInfo() {
+    interactedRef.current = true;
     if (!url.trim()) {
       setError("請輸入網址");
       return;
@@ -111,6 +303,7 @@ export function App() {
   }
 
   function handleDownload() {
+    interactedRef.current = true;
     if (!url.trim()) {
       setError("請輸入網址");
       return;
@@ -121,10 +314,18 @@ export function App() {
     startDownload.mutate();
   }
 
-  function handleFormat(next: Format) {
-    setFormat(next);
-    setResult(null);
+  function clearJobState() {
+    if (pendingJobId) setDismissedJobId(pendingJobId);
     setPendingJobId(null);
+    setResult(null);
+    setError("");
+  }
+
+  function handleFormat(next: Format) {
+    interactedRef.current = true;
+    if (next === format) return;
+    setFormat(next);
+    clearJobState();
   }
 
   // Prefetch the finished file (up to 64MB; bigger files save through the
@@ -186,6 +387,7 @@ export function App() {
     "rounded-lg bg-[var(--accent)] px-6 py-3 text-base font-medium text-[var(--on-accent)] transition-colors hover:enabled:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:bg-[var(--disabled)] disabled:text-[var(--dim)]";
   const inputClass =
     "min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-base text-[var(--text)] outline-none transition-colors focus:border-[var(--accent)]";
+  const visibleInfo = info && info.url === url.trim() ? info : null;
 
   return (
     <div className="min-h-screen bg-[var(--bg)]">
@@ -201,7 +403,10 @@ export function App() {
               aria-label="影片連結"
               placeholder="貼上 YouTube / 支援網站的連結"
               value={url}
-              onChange={(event) => setUrl(event.target.value)}
+              onChange={(event) => {
+                interactedRef.current = true;
+                setUrl(event.target.value);
+              }}
               onKeyDown={(event) => {
                 if (event.key === "Enter") handleInfo();
               }}
@@ -218,22 +423,22 @@ export function App() {
           </div>
 
           {/* 影片資訊顯示 */}
-          {info?.ok && (
+          {visibleInfo && (
             <div className="mb-4 rounded-lg bg-[var(--surface-alt)] p-4">
               <div className="flex items-start gap-3">
-                {info.thumbnailUrl && (
+                {visibleInfo.thumbnailUrl && (
                   <img
-                    src={info.thumbnailUrl}
+                    src={visibleInfo.thumbnailUrl}
                     alt="縮圖"
                     className="h-[68px] w-[120px] shrink-0 rounded-md object-cover"
                   />
                 )}
                 <div className="min-w-0 flex-1">
                   <div className="mb-1 font-semibold break-words text-[var(--text)]">
-                    {info.title ?? "未知標題"}
+                    {visibleInfo.title ?? "未知標題"}
                   </div>
                   <div className="text-sm text-[var(--dim)]">
-                    {info.duration ? formatDuration(info.duration) : "未知長度"}
+                    {visibleInfo.duration ? formatDuration(visibleInfo.duration) : "未知長度"}
                   </div>
                 </div>
               </div>
@@ -269,7 +474,10 @@ export function App() {
               <select
                 aria-label="畫質"
                 value={quality}
-                onChange={(event) => setQuality(event.target.value as Quality)}
+                onChange={(event) => {
+                  interactedRef.current = true;
+                  setQuality(event.target.value as Quality);
+                }}
                 className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 text-base text-[var(--text)]"
               >
                 <option value="best">最佳畫質</option>
@@ -386,6 +594,17 @@ export function App() {
             >
               {error || jobData?.message}
             </div>
+          )}
+
+          {/* 清除任務狀態：恢復的任務卡住或不想等時，回到乾淨表單重試 */}
+          {(pendingJobId !== null || result !== null) && (
+            <button
+              type="button"
+              onClick={clearJobState}
+              className="mt-4 block w-full p-2 text-center text-sm text-[var(--dim)] underline"
+            >
+              清除此任務狀態，重新開始
+            </button>
           )}
         </div>
       </main>

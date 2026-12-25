@@ -5,7 +5,7 @@
 // file is stored in ctx.blobs for the client to save.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, eq, lt, ne } from "drizzle-orm";
+import { and, asc, desc, eq, lt, ne } from "drizzle-orm";
 import { privileged } from "@space/privileged";
 import * as schema from "./schema";
 
@@ -55,12 +55,45 @@ async function ownThumbnail(ctx: Ctx, thumbnailUrl: string | null): Promise<stri
 // opportunistically so expiry holds even if a scheduled run is missed.
 const RETENTION_MS = 15 * 60 * 1000;
 
+// A downloading job whose agent has reported no progress for this long is
+// dead (session recycled, host gone). The agent reports progress about
+// every 30s while yt-dlp runs and on every file chunk, so 20 minutes of
+// silence is not a slow download. Marking it failed matters now that the
+// client persists and restores the job id: a stuck job must not lock the
+// restored page in "下載中" forever.
+const STALE_DOWNLOAD_MS = 20 * 60 * 1000;
+
 async function cleanupExpired(ctx: Ctx): Promise<{ deletedJobs: number; deletedFiles: number }> {
   const cutoffMs = Date.now() - RETENTION_MS;
   const cutoff = new Date(cutoffMs);
   const db = ctx.db<typeof schema>();
   let deletedJobs = 0;
   let deletedFiles = 0;
+  let timedOutJobs = 0;
+  try {
+    const stale = await db
+      .select()
+      .from(schema.jobs)
+      .where(
+        and(
+          eq(schema.jobs.status, "downloading"),
+          lt(schema.jobs.updatedAt, new Date(Date.now() - STALE_DOWNLOAD_MS)),
+        ),
+      );
+    for (const job of stale) {
+      await db
+        .update(schema.jobs)
+        .set({
+          status: "failed",
+          message: "下載中斷或逾時，請重新下載",
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.jobs.id, job.id));
+      timedOutJobs++;
+    }
+  } catch {
+    // Cleanup must never break the action that triggered it.
+  }
   try {
     const expired = await db
       .select()
@@ -100,7 +133,7 @@ async function cleanupExpired(ctx: Ctx): Promise<{ deletedJobs: number; deletedF
       // Best effort; next sweep retries.
     }
   }
-  if (deletedJobs > 0 || deletedFiles > 0) ctx.invalidateQueries();
+  if (deletedJobs > 0 || deletedFiles > 0 || timedOutJobs > 0) ctx.invalidateQueries();
   return { deletedJobs, deletedFiles };
 }
 
@@ -110,6 +143,44 @@ function base64ToBytes(base64: string): Uint8Array {
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return bytes;
 }
+
+type JobRow = typeof schema.jobs.$inferSelect;
+const QUALITIES = ["best", "1080", "720", "480", "360"] as const;
+type Quality = (typeof QUALITIES)[number];
+
+// Everything the client needs to rebuild the form and the download
+// button from a job alone, after a reload or on a fresh page.
+async function jobSnapshot(ctx: Ctx, job: JobRow) {
+  return {
+    jobId: job.id,
+    url: job.url,
+    format: job.format,
+    quality: (QUALITIES.includes(job.quality as Quality) ? job.quality : "best") as Quality,
+    title: job.title,
+    status: job.status,
+    progress: job.progress,
+    message: job.message,
+    downloadUrl: job.blobKey ? await ctx.blobs.getUrl(job.blobKey) : null,
+    filename: job.filename,
+    fileSize: job.fileSize,
+    startedAtMs: job.createdAt.getTime(),
+  };
+}
+
+const jobSnapshotSchema = z.object({
+  jobId: z.string(),
+  url: z.string(),
+  format: z.enum(["video", "audio"]),
+  quality: z.enum(QUALITIES),
+  title: z.string().nullable(),
+  status: z.enum(["downloading", "completed", "failed"]),
+  progress: z.number(),
+  message: z.string(),
+  downloadUrl: z.string().nullable(),
+  filename: z.string().nullable(),
+  fileSize: z.number().nullable(),
+  startedAtMs: z.number(),
+});
 
 // Downloads never run inside the startDownload request: the daemon caps a
 // request at 30s wall-clock, and most downloads take longer. Instead the
@@ -139,14 +210,14 @@ async function startAgentDownload(
     ...(filename
       ? []
       : [
-          `2. Get the title for the saved filename: yt-dlp (resolve it first: command -v yt-dlp, else ~/workspace/tools/ytvenv/bin/yt-dlp, else pip install yt-dlp; add --js-runtimes node:$(command -v node) if node exists) --print title --simulate --no-warnings --no-playlist ${quotedUrl} — sanitize it by replacing <>:"/\\|?* and control characters with _ and trimming to 120 chars, then use "<title>.${ext}" as the filename in step 7; if that lookup fails, use "${jobId}.${ext}".`,
+          `2. Get the title for the saved filename: ~/workspace/tools/ytvenv/bin/yt-dlp --js-runtimes node:/usr/bin/node --print title --simulate --no-warnings --no-playlist ${quotedUrl} — sanitize it by replacing <>:"/\\|?* and control characters with _ and trimming to 120 chars, then use "<title>.${ext}" as the filename in step 7; if that lookup fails, use "${jobId}.${ext}".`,
         ]),
-    `${filename ? 2 : 3}. Run exactly: mkdir -p ~/workspace/yt-dlp-space/downloads && yt-dlp (same resolved binary as above; add --js-runtimes node:$(command -v node) and --ffmpeg-location $(command -v ffmpeg) when available) ${formatArgs} --no-warnings --no-playlist --newline -o ~/workspace/yt-dlp-space/downloads/${jobId}.${ext} ${quotedUrl}`,
+    `${filename ? 2 : 3}. Run exactly: mkdir -p ~/workspace/yt-dlp-space/downloads && ~/workspace/tools/ytvenv/bin/yt-dlp --js-runtimes node:/usr/bin/node --ffmpeg-location /usr/bin/ffmpeg ${formatArgs} --no-warnings --no-playlist --newline -o ~/workspace/yt-dlp-space/downloads/${jobId}.${ext} ${quotedUrl}`,
     `   If that fails with HTTP 403, retry once with the alternate format selector ${args.format === "audio" ? "'-f bestaudio[ext=m4a]/bestaudio/best -x --audio-format mp3'" : "'-f best[ext=mp4]/best --merge-output-format mp4'"} before reporting failure.`,
     `   Run it in the background redirecting output to /tmp/${jobId}.log, and while it runs, every ~30 seconds read the last [download] percent from the log and call artifact action updateJobProgress on slug ${ctx.slug} with {"jobId":"${jobId}","progress":<percent>,"message":"下載中 <percent>%"}. Skip progress calls if the download finishes quickly.`,
-    `${filename ? 3 : 4}. If anything fails at any step (tool missing, command error, file not found), you MUST call action failJob with {"jobId":"${jobId}","message":"下載失敗：<last ERROR line>"} and stop.`,
+    `${filename ? 3 : 4}. If yt-dlp fails, call action failJob with {"jobId":"${jobId}","message":"下載失敗：<last ERROR line>"} and stop.`,
     `${filename ? 4 : 5}. On success, split the file into 8MB pieces: cd ~/workspace/yt-dlp-space/downloads && split -b 8M ${jobId}.${ext} ${jobId}.part-  (pieces are named ${jobId}.part-aa, -ab, ... in order).`,
-    `${filename ? 5 : 6}. For each piece in order, call action appendJobChunk with {"jobId":"${jobId}","index":<0-based index>,"totalChunks":<piece count>,"dataBase64":{"$file":"$HOME/workspace/yt-dlp-space/downloads/<piece name>" (expand $HOME to the real home path)}}.`,
+    `${filename ? 5 : 6}. For each piece in order, call action appendJobChunk with {"jobId":"${jobId}","index":<0-based index>,"totalChunks":<piece count>,"dataBase64":{"$file":"/home/hatch/workspace/yt-dlp-space/downloads/<piece name>"}}.`,
     `${filename ? 6 : 7}. Call action completeJob with {"jobId":"${jobId}","totalChunks":<piece count>,"filename":${filename ? JSON.stringify(filename) : `"<filename from step 2>"`},"ext":"${ext}"}.`,
     `${filename ? 7 : 8}. Delete the downloaded file and pieces, then stop. Do not message the user; the space UI shows progress and the finished download.`,
   ].join("\n");
@@ -253,7 +324,8 @@ export const Actions = {
     },
   }),
   getJob: defineAction({
-    description: "查詢背景下載任務的狀態、進度與訊息；完成時附上檔案下載連結。",
+    description:
+      "查詢背景下載任務的狀態、進度與訊息，並回傳網址/格式/畫質讓重新載入的頁面恢復表單；完成時附上檔案下載連結。",
     request: z.object({ jobId: z.string().min(1).max(64) }),
     response: z.object({
       status: z.enum(["downloading", "completed", "failed"]),
@@ -262,13 +334,15 @@ export const Actions = {
       downloadUrl: z.string().nullable(),
       filename: z.string().nullable(),
       fileSize: z.number().nullable(),
+      url: z.string().nullable(),
+      format: z.enum(["video", "audio"]).nullable(),
+      quality: z.enum(QUALITIES).nullable(),
+      title: z.string().nullable(),
+      startedAtMs: z.number().nullable(),
     }),
     async handler(ctx, args) {
-      const [job] = await ctx
-        .db<typeof schema>()
-        .select()
-        .from(schema.jobs)
-        .where(eq(schema.jobs.id, args.jobId));
+      const db = ctx.db<typeof schema>();
+      const [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.id, args.jobId));
       if (!job) {
         return {
           status: "failed" as const,
@@ -277,10 +351,16 @@ export const Actions = {
           downloadUrl: null,
           filename: null,
           fileSize: null,
+          url: null,
+          format: null,
+          quality: null,
+          title: null,
+          startedAtMs: null,
         };
       }
       if (job.status !== "downloading" && job.updatedAt.getTime() < Date.now() - RETENTION_MS) {
         await cleanupExpired(ctx);
+        const snapshot = await jobSnapshot(ctx, job);
         return {
           status: "failed" as const,
           progress: 0,
@@ -288,17 +368,53 @@ export const Actions = {
           downloadUrl: null,
           filename: null,
           fileSize: null,
+          url: snapshot.url,
+          format: snapshot.format,
+          quality: snapshot.quality,
+          title: snapshot.title,
+          startedAtMs: snapshot.startedAtMs,
         };
       }
       await cleanupExpired(ctx);
+      // Re-read after cleanup: it may have just timed out a stale
+      // downloading job, and the client should see that immediately.
+      const [fresh] = await db.select().from(schema.jobs).where(eq(schema.jobs.id, args.jobId));
+      const snapshot = await jobSnapshot(ctx, fresh ?? job);
       return {
-        status: job.status,
-        progress: job.progress,
-        message: job.message,
-        downloadUrl: job.blobKey ? await ctx.blobs.getUrl(job.blobKey) : null,
-        filename: job.filename,
-        fileSize: job.fileSize,
+        status: snapshot.status,
+        progress: snapshot.progress,
+        message: snapshot.message,
+        downloadUrl: snapshot.downloadUrl,
+        filename: snapshot.filename,
+        fileSize: snapshot.fileSize,
+        url: snapshot.url,
+        format: snapshot.format,
+        quality: snapshot.quality,
+        title: snapshot.title,
+        startedAtMs: snapshot.startedAtMs,
       };
+    },
+  }),
+
+  getLatestJob: defineAction({
+    description:
+      "回傳最近一個下載任務（網址、格式、狀態、完成檔案連結），讓遺失本地狀態的頁面恢復；只回給空間擁有者。",
+    request: z.object({}),
+    response: z.object({ job: jobSnapshotSchema.nullable() }),
+    async handler(ctx) {
+      // The latest job reveals what was downloaded and hands out the
+      // finished file, so it is owner-only. Guests of a shared copy
+      // still recover their own state from their browser storage.
+      if (!ctx.viewer?.isOwner) return { job: null };
+      await cleanupExpired(ctx);
+      const [job] = await ctx
+        .db<typeof schema>()
+        .select()
+        .from(schema.jobs)
+        .orderBy(desc(schema.jobs.createdAt))
+        .limit(1);
+      if (!job) return { job: null };
+      return { job: await jobSnapshot(ctx, job) };
     },
   }),
 
