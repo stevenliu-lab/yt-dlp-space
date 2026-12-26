@@ -49,10 +49,12 @@ async function ownThumbnail(ctx: Ctx, thumbnailUrl: string | null): Promise<stri
   }
 }
 
-// Finished files are kept for 15 minutes so the user can save them, then
-// deleted automatically (privacy + disk space). A scheduled cleanupExpired
-// run sweeps every 5 minutes; getInfo/startDownload/getJob also sweep
-// opportunistically so expiry holds even if a scheduled run is missed.
+// The finished file is deleted immediately once the user takes it (the
+// client calls deleteJobFile right after saving), not left sitting in the
+// space. RETENTION_MS is only a backstop for files that are never taken:
+// a scheduled cleanupExpired run sweeps every 5 minutes, and
+// getInfo/startDownload/getJob also sweep opportunistically so an
+// abandoned file still disappears even if a scheduled run is missed.
 const RETENTION_MS = 15 * 60 * 1000;
 
 // A downloading job whose agent has reported no progress for this long is
@@ -309,7 +311,10 @@ export const Actions = {
       // the failure the user hit. Create the job, hand it to the
       // background agent, and return right away; the client polls getJob.
       await cleanupExpired(ctx);
-      const jobId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      // Unguessable id: it doubles as the capability token for getJob and
+      // deleteJobFile, so nobody can read or delete another viewer's job
+      // by guessing a timestamp-based id.
+      const jobId = crypto.randomUUID();
       await ctx.db<typeof schema>().insert(schema.jobs).values({
         id: jobId,
         url: args.url,
@@ -364,7 +369,7 @@ export const Actions = {
         return {
           status: "failed" as const,
           progress: 0,
-          message: "檔案已超過 15 分鐘自動刪除，請重新下載",
+          message: "檔案已自動刪除，請重新下載",
           downloadUrl: null,
           filename: null,
           fileSize: null,
@@ -537,8 +542,33 @@ export const Actions = {
     },
   }),
 
+  deleteJobFile: defineAction({
+    description:
+      "使用者取走（儲存）完成檔案後立刻刪除伺服器暫存：檔案 blob、切片與任務紀錄一併刪掉，不等自動清理。",
+    request: z.object({ jobId: z.string().min(1).max(64) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.id, args.jobId));
+      if (job?.blobKey) {
+        try {
+          await ctx.blobs.delete(job.blobKey);
+        } catch {
+          // Already gone; the cleanup sweep is the backstop.
+        }
+      }
+      await db.batch([
+        db.delete(schema.jobChunks).where(eq(schema.jobChunks.jobId, args.jobId)),
+        db.delete(schema.jobs).where(eq(schema.jobs.id, args.jobId)),
+      ]);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
   cleanupExpired: defineAction({
-    description: "刪除完成或失敗超過 15 分鐘的下載任務、檔案與縮圖（排程每 5 分鐘自動執行）。",
+    description:
+      "兜底清理：刪除完成但未被取走、或失敗超過 15 分鐘的下載任務、檔案與縮圖（排程每 5 分鐘自動執行）；正常取走的檔案由 deleteJobFile 立刻刪除。",
     request: z.object({}),
     response: z.object({
       ok: z.boolean(),

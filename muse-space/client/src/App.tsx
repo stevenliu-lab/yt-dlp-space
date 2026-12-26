@@ -5,6 +5,10 @@
 // 載入、切換 App、離開再回來都會恢復並繼續輪詢 getJob，完成後下載按鈕
 // 還在。localStorage 被清掉時，改向伺服器問最近一個任務（getLatestJob，
 // 只回給空間擁有者）接回來。
+//
+// 暫存刪除：使用者一取走（儲存）完成檔案，立刻呼叫 deleteJobFile 刪掉
+// 伺服器上的檔案與任務紀錄，不等自動清理；只有沒被取走的檔案才由
+// 伺服器的兜底清理在一段時間後刪掉。
 
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
@@ -107,6 +111,8 @@ export function App() {
   const [dismissedJobId, setDismissedJobId] = useState<string | null>(restored.dismissedJobId);
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState("");
+  // Shown after the user saves the file and the server copy is deleted.
+  const [savedNotice, setSavedNotice] = useState(false);
   // The finished file, fetched as soon as the download completes so the
   // save tap can act synchronously inside the user gesture. Fetching on
   // tap and clicking a download link afterwards loses the gesture on
@@ -119,6 +125,9 @@ export function App() {
   const interactedRef = useRef(false);
   const adoptedLatestRef = useRef(false);
   const syncedJobRef = useRef<string | null>(null);
+  // True while a direct download fetches the file into memory so the
+  // server copy can be deleted immediately after, with no waiting.
+  const [preparingDirect, setPreparingDirect] = useState(false);
 
   // Persist form + job state on every change.
   useEffect(() => {
@@ -262,13 +271,14 @@ export function App() {
     }
   }, [jobData, pendingJobId, url]);
 
-  // The finished file is deleted 15 minutes after completion. If the
-  // restored job is gone or expired, drop it (and remember it as
-  // dismissed) instead of resurrecting the same error on every load.
+  // A finished file the user never took is deleted by the server's
+  // backstop cleanup. If the restored job is gone or expired, drop it
+  // (and remember it as dismissed) instead of resurrecting the same
+  // error on every load.
   useEffect(() => {
     if (jobData?.status !== "failed" || pendingJobId === null) return;
     const gone =
-      jobData.message === "找不到此作業" || jobData.message.includes("已超過 15 分鐘");
+      jobData.message === "找不到此作業" || jobData.message.includes("已自動刪除");
     if (!gone) return;
     setDismissedJobId(pendingJobId);
     setPendingJobId(null);
@@ -302,12 +312,23 @@ export function App() {
     getInfo.mutate(url.trim());
   }
 
+  // Delete the server-side copy of a job right now (file blob + row).
+  // Fire-and-forget: the backstop cleanup covers a failed call.
+  function deleteServerFile(jobId: string | null) {
+    if (!jobId) return;
+    void api.deleteJobFile({ jobId }).catch(() => {});
+  }
+
   function handleDownload() {
     interactedRef.current = true;
     if (!url.trim()) {
       setError("請輸入網址");
       return;
     }
+    // Starting over replaces any previous finished file: delete its
+    // server copy immediately instead of leaving it for the cleanup.
+    deleteServerFile(pendingJobId ?? result?.jobId ?? null);
+    setSavedNotice(false);
     setError("");
     setResult(null);
     setPendingJobId(null);
@@ -315,10 +336,33 @@ export function App() {
   }
 
   function clearJobState() {
+    // Discarding the job also deletes the server copy immediately.
+    deleteServerFile(pendingJobId ?? result?.jobId ?? null);
     if (pendingJobId) setDismissedJobId(pendingJobId);
     setPendingJobId(null);
     setResult(null);
     setError("");
+  }
+
+  // The user has taken the file: delete the server copy immediately and
+  // return to a clean form (url/info stay, so re-downloading is one tap).
+  // The "deleted" notice shows only after the server confirms; on failure
+  // the job stays so the user can retry with the clear button, and the
+  // backstop cleanup deletes it either way.
+  async function takeFile() {
+    const jobId = pendingJobId ?? result?.jobId ?? null;
+    if (jobId) {
+      try {
+        await api.deleteJobFile({ jobId });
+      } catch {
+        setError("檔案已儲存，但伺服器暫存刪除失敗，將由自動清理刪除。");
+        return;
+      }
+      setDismissedJobId(jobId);
+    }
+    setPendingJobId(null);
+    setResult(null);
+    setSavedNotice(true);
   }
 
   function handleFormat(next: Format) {
@@ -369,17 +413,49 @@ export function App() {
 
   // Save synchronously inside the tap: on touch devices the system share
   // sheet (which offers saving to Files/Downloads) is the reliable path in
-  // a webview; elsewhere a plain download link click works.
+  // a webview; elsewhere a plain download link click works. The file is
+  // already in memory, so once the user takes it the server copy is
+  // deleted immediately. Cancelling the share sheet keeps the file.
   function handleSave() {
     if (!preparedFile) return;
     const touch = window.matchMedia("(pointer: coarse)").matches;
     if (touch && typeof navigator.canShare === "function" && navigator.canShare({ files: [preparedFile] })) {
-      navigator.share({ files: [preparedFile], title: preparedFile.name }).catch((shareError: unknown) => {
-        if (shareError instanceof Error && shareError.name === "AbortError") return;
-        anchorDownload(preparedFile);
-      });
+      navigator
+        .share({ files: [preparedFile], title: preparedFile.name })
+        .then(() => takeFile())
+        .catch((shareError: unknown) => {
+          if (shareError instanceof Error && shareError.name === "AbortError") return;
+          anchorDownload(preparedFile);
+          void takeFile();
+        });
     } else {
       anchorDownload(preparedFile);
+      void takeFile();
+    }
+  }
+
+  // Direct download (file too large to prefetch, or prefetch failed):
+  // fetch the whole file into memory first, save it from there, then
+  // delete the server copy immediately — no waiting period where the
+  // temp file lingers, and no deleting it out from under the browser.
+  async function handleDirectDownload() {
+    if (!downloadUrl || preparingDirect) return;
+    setPreparingDirect(true);
+    setError("");
+    try {
+      const res = await fetch(downloadUrl);
+      if (!res.ok) throw new Error("fetch failed");
+      const blob = await res.blob();
+      anchorDownload(
+        new File([blob], downloadFilename ?? "download", {
+          type: blob.type || "application/octet-stream",
+        }),
+      );
+      await takeFile();
+    } catch {
+      setError("下載檔案失敗，伺服器暫存還在，請再試一次。");
+    } finally {
+      setPreparingDirect(false);
     }
   }
 
@@ -505,8 +581,13 @@ export function App() {
             {downloading ? "下載中..." : completed ? "下載完成" : "開始下載"}
           </button>
           <p className="mt-2 text-center text-sm text-[var(--dim)]">
-            下載完成的檔案會在 15 分鐘後自動刪除，請及時儲存。
+            儲存檔案後，伺服器上的暫存會立刻刪除。
           </p>
+          {savedNotice && (
+            <div className="mt-4 rounded-lg bg-[var(--accent-tint)] p-3 text-center text-base font-medium text-[var(--accent)]">
+              檔案已儲存，伺服器暫存已刪除。
+            </div>
+          )}
 
           {/* 狀態顯示 */}
           {(downloading || completed) && (
@@ -558,13 +639,18 @@ export function App() {
               >
                 {`點擊下載檔案${downloadSize ? `（${formatSize(downloadSize)}）` : ""}`}
               </button>
-              <a
-                href={downloadUrl}
-                download={downloadFilename ?? undefined}
-                className="mt-2 block text-center text-sm text-[var(--dim)] underline"
+              <button
+                type="button"
+                onClick={() => {
+                  // File is already in memory: save it and delete the
+                  // server copy right away.
+                  anchorDownload(preparedFile);
+                  void takeFile();
+                }}
+                className="mt-2 block w-full p-1 text-center text-sm text-[var(--dim)] underline"
               >
                 或點此直接下載
-              </a>
+              </button>
             </>
           )}
           {completed && downloadUrl && prepareState === "loading" && (
@@ -577,13 +663,16 @@ export function App() {
             </button>
           )}
           {completed && downloadUrl && (prepareState === "failed" || prepareState === "idle") && (
-            <a
-              href={downloadUrl}
-              download={downloadFilename ?? undefined}
-              className="mt-4 block w-full rounded-lg bg-[var(--accent-tint)] p-3 text-center text-base font-medium text-[var(--accent)]"
+            <button
+              type="button"
+              onClick={() => void handleDirectDownload()}
+              disabled={preparingDirect}
+              className="mt-4 block w-full rounded-lg bg-[var(--accent-tint)] p-3 text-center text-base font-medium text-[var(--accent)] disabled:opacity-60"
             >
-              {`點擊下載檔案${downloadSize ? `（${formatSize(downloadSize)}）` : ""}`}
-            </a>
+              {preparingDirect
+                ? "下載檔案中..."
+                : `點擊下載檔案${downloadSize ? `（${formatSize(downloadSize)}）` : ""}`}
+            </button>
           )}
 
           {/* 錯誤顯示 */}
